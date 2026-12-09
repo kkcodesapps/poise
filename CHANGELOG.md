@@ -2,6 +2,69 @@
 
 Every TestFlight build bumps the version; the section for it becomes the build's "What to Test" notes.
 
+## 0.23.3 — 2026-12-04
+
+- KEPT on Home now reads "+$3,150 by Dec 31": how much your money grows this month, on top of what you already have, not what's left in the account. If you're on course to spend more than comes in, it shows "−$480 by Dec 31".
+- The "On pace to keep" insight says the same thing in words.
+
+## 0.23.2 — 2026-12-04
+
+- KEPT on Home now says where the month is heading in dollars: "on pace to keep $3,150" instead of a month-to-date figure that went negative every month until payday. If you're on course to spend more than comes in, it says how much over.
+- The "On pace to keep" insight uses the same forecast.
+
+## 0.23.1 — 2026-12-04
+
+- Charge notifications come once, when the charge first goes through (usually while it's pending). The bank posting it a few days later no longer sends a second one.
+- Home stays smooth as your history grows. The feed draws the first screenful straight away and adds more as you scroll, instead of drawing every charge at once. The numbers behind the verdict, cards and insights are now worked out in the background, so updates never stall scrolling.
+
+## 0.23.0 — 2026-11-30
+
+- Cards in To sort now say what each charge was. Under the amount you'll see what was in the Amazon order (or the category for anything else), then the card and the day. Each charge listed below has the same line it gets everywhere else in the app.
+- Swipe in four directions: right for Subscription, up for Bill, left for Just a purchase, down to skip. The answer you're heading for shows on the card, and that edge of the screen lights up. A small guide shows the four directions on the first card until your first swipe.
+- Back: once you've answered a card, a Back button next to Close brings it back and clears your answer. Tap it as many times as you need. A short note says what was undone.
+
+## 0.22.0 — 2026-11-19
+
+- The before-payday sheet has a new look. Each thing due before payday gets its own colour, and that colour carries through its bar, the small round icon under the bar, and its row in the list. Income stays green, and what's yours stays indigo.
+- Tap a bar, its icon, or its row and all three light up together. A note above the chart gives the full name, the amount and day, and what's left after it.
+- Bars rise in one by one when the sheet opens. The money that's yours sits in its own card at the bottom, with its share of your cash. Cards due after payday are shown as small chips instead of a sentence.
+
+## 0.21.1 — 2026-11-16
+
+- The before-payday chart keeps every label at full size. When there are many bars, the labels alternate between two rows, with a thin line to their bar. Long card names are shortened ("Robinhood Credit Card" → "Robinhood"), and a name that still won't fit shows its first word instead of being shrunk or cut mid-word.
+- In the list under the chart, long names wrap onto a second line instead of being cut off.
+
+## 0.21.0 — 2026-11-15
+
+- Leaks no longer guesses that anything charged twice is a subscription. New finds wait in a "To sort" row at the top of Leaks.
+- Tap it to go through them one at a time on full-screen cards: the merchant, the amount, how often it was charged and when. Answer Subscription, Bill, or Just a purchase — or swipe right for a subscription, left for a purchase. Skip keeps one for later.
+- Only what you've sorted shows under Subscriptions and Bills. Just a purchase means Poise won't ask about it again.
+
+## 0.20.1 — 2026-11-15
+
+- Where lists every category against usual. The "more categories" fold at the bottom is gone, so nothing is hidden behind a tap.
+
+## 0.20.0 — 2026-11-15
+
+- The Home card no longer has a tip under your balance. Things worth a look (refunds owed, fees, price changes) stay in Leaks and Watching.
+- "Heads up" now only means money: you'd run short before payday, or you're spending more than comes in. A refund that's still owed, or a fee, no longer turns the card red.
+- Price rises only count when they're on something you pay, at least $1 and at least 3%. A deposit going up by 30¢ isn't a leak, and it won't show up in Your week either.
+
+## 0.19.1 — 2026-11-14
+
+- No more "Something went wrong — JWT issued at future" pop-ups. Just after Poise renews your sign-in, the server can briefly treat the new pass as not valid yet. That clears up within seconds, so Poise now waits a moment and tries again quietly, instead of showing the error.
+
+## 0.19.0 — 2026-11-14
+
+- Home now shows what's in checking & cash, under AHEAD. A thin bar beneath it splits that total: the indigo part is yours until payday, the grey parts are already spoken for. Tap the number or the bank icon to see which accounts it adds up and how much hasn't posted yet.
+- Tap AHEAD or the bar to see how Ahead is worked out. A chart steps down from your total, past each card statement, bills and savings, to what's yours. Below it, a list shows when each one leaves. Cards due after payday are named at the bottom, so it's clear why they aren't counted yet.
+
+## 0.18.0 — 2026-11-13
+
+- Amazon no longer says "Signed out" when it isn't. Amazon keeps its payments page open for weeks, so order numbers keep arriving. It only shows what was in an order for about an hour after you sign in. Poise used to treat that hour running out as a sign-out. Now the Amazon page stays Connected and says how many orders still need their contents, with a "Sign in to read N orders" button. Signing in reads them straight away.
+- "Amazon signed you out" now only appears when the payments page itself wants a sign-in, and it says since when charges have been missing their order.
+- Background checks no longer keep trying order pages Amazon won't open without a fresh sign-in.
+
 ## 0.17.1 — 2026-11-11
 
 - Amazon charges get their order numbers again. Amazon redesigned its Payments page around Nov 2: the heading Poise looked for is gone, and older charges now load as you scroll instead of behind a "Next Page" button. Every check since then quietly read nothing, so recent Amazon charges had no order. Poise reads the new page now, and the next check fills in the ones it missed.

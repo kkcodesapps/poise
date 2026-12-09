@@ -35,6 +35,8 @@ final class AppModel {
     /// The feed's copy: one row per movement. Both halves of a transfer or card payment are real, and the engines need
     /// both, but a feed showing each twice reads as paying twice.
     var feed: [PoiseKit.Transaction] = []
+    /// The feed already grouped by day, newest first, built once per recompute rather than on every redraw of Home.
+    var feedDays: [FeedDay] = []
     var streams: [RecurringStream] = []
     var verdict: Verdict?
     var pace: Pace?
@@ -104,6 +106,17 @@ final class AppModel {
     var amazonItemsWanted = 0
     /// Why the last one that failed did.
     var amazonItemsFailure: String?
+    /// Amazon wants a fresh sign-in before it shows what was in an order. Order numbers still arrive meanwhile.
+    var amazonContentsNeedSignIn = false
+    /// Orders Poise has a number for but hasn't read the contents of, and how many orders that's out of.
+    var amazonContentsWaiting: Int {
+        Set(raw.compactMap(\.orderRef)).filter { orderItems[$0] == nil }.count
+    }
+    var amazonOrderCount: Int { Set(raw.compactMap(\.orderRef)).count }
+    /// The oldest Amazon charge still without an order, for "charges since …".
+    var amazonUnmatchedSince: Date? {
+        raw.filter { $0.merchantKey.hasPrefix("amazon") && $0.orderRef == nil }.map(\.displayDate).min()
+    }
     var amazonOrdersRead = 0
     var amazonPagesRead = 0
     /// The oldest order the last read reached. Short of the oldest charge means it ran out of road, not out of matches.
@@ -197,6 +210,9 @@ final class AppModel {
     private var linker: BankLinker?
     private let wallet = WalletSource(client: Backend.client)
     private var raw: [PoiseKit.Transaction] = []
+    @ObservationIgnored private var computeTask: Task<Void, Never>?
+    @ObservationIgnored private var computeGeneration = 0
+    @ObservationIgnored private var recomputeAgain = false
     private var logos: [String: String] = [:]
     private(set) var acknowledged: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "acknowledgedInsights") ?? [])
 
@@ -228,7 +244,20 @@ final class AppModel {
     /// Errors worth an alert. A cancelled request — the pull ended, the view went away, the app backgrounded — isn't one.
     private func report(_ error: Error) {
         if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+        // Right after the session token refreshes, the database can briefly see it as minted in the future (its clock
+        // trails the auth server's by a second or two). Nothing is wrong and nothing for the user to do: say nothing,
+        // and fetch again once the clocks agree.
+        if Self.isClockSkew(error) {
+            log.info("token not yet valid; reloading quietly")
+            Task { try? await Task.sleep(for: .seconds(4)); await reload(retry: false, quiet: true) }
+            return
+        }
         errorMessage = error.localizedDescription
+    }
+
+    nonisolated static func isClockSkew(_ error: Error) -> Bool {
+        let text = "\(error.localizedDescription) \(error)".lowercased()
+        return text.contains("issued at future") || text.contains("jwt issued at")
     }
 
     /// Where: the current window's breakdown, recomputed on demand.
@@ -340,7 +369,7 @@ final class AppModel {
             // A sign-out on record is checked again, quietly, before it's shown: most of them Amazon lets straight back
             // in, and a banner for one of those only asks the user to tap a button that does nothing they can see.
             let recheck = amazon.isConnected && amazon.hasLapsed && (amazon.lastChecked.map { Date.now.timeIntervalSince($0) > Self.lapsedRecheck } ?? true)
-            amazonConnected = amazon.isConnected; amazonLapsed = amazon.hasLapsed && !recheck; amazonCheckedAt = amazon.lastChecked
+            amazonConnected = amazon.isConnected; amazonLapsed = amazon.hasLapsed && !recheck; amazonContentsNeedSignIn = amazon.contentsNeedSignIn; amazonCheckedAt = amazon.lastChecked
             amazonOrdersRead = amazon.ordersRead; amazonPagesRead = amazon.pagesRead; amazonReachedBack = amazon.reachedBack
             // A connected Amazon is checked on launch, at most every six hours — new charges arrive with their order.
             Task { await syncAmazonIfDue(notBefore: 6 * 3600, maxPages: 3, items: 8) }
@@ -410,6 +439,14 @@ final class AppModel {
             if let i = args.firstIndex(of: "-horizon"), i + 1 < args.count, let d = Int(args[i + 1]) { horizonDays = d }
             // `-amazon [connect|signin|connection]` opens the Amazon screens (screenshots, checks).
             // `-amazon-dump` saves the reader's view of Amazon's order, invoice and payments pages (building a reader).
+            // `-amazon-waiting` previews §45 A: contents waiting on a sign-in. Sample data has no order numbers, so the
+            // Amazon charges get made-up ones in memory — nothing is saved.
+            if args.contains("-amazon-waiting") {
+                amazonContentsNeedSignIn = true
+                Task { try? await Task.sleep(for: .seconds(3))
+                    for i in raw.indices where raw[i].merchantKey.hasPrefix("amazon") && raw[i].orderRef == nil { raw[i].orderRef = String(format: "113-0000000-%07d", i) }
+                    if let first = raw.firstIndex(where: { $0.orderRef != nil }) { amazonOrdersRead = 31; amazonPagesRead = 4; _ = first } }
+            }
             if args.contains("-amazon-sync") { Task { try? await Task.sleep(for: .seconds(10)); let before = raw.count; let n = await syncAmazon(maxPages: 4, items: 0); Logger(subsystem: "com.koliokolev.poise", category: "amazon").info("debug sync matched \(n, privacy: .public) of \(before, privacy: .public) charges, amazon without order \(self.raw.filter { $0.merchantKey.hasPrefix("amazon") && $0.orderRef == nil }.count, privacy: .public)") } }
             if args.contains("-amazon-pager") { Task { try? await Task.sleep(for: .seconds(3)); await AmazonSource.shared.debugPager() } }
             if args.contains("-amazon-dump") { Task { try? await Task.sleep(for: .seconds(3)); await AmazonSource.shared.debugDump() } }
@@ -549,12 +586,16 @@ final class AppModel {
         } catch {
             log.error("start failed: \(error.localizedDescription, privacy: .public)")
             if error is CancellationError { return }
-            if launch == .loading { launch = .failed } else { report(error) }
+            if launch == .loading {
+                // Skew at launch is the same blip: try again once before calling the launch a failure.
+                if Self.isClockSkew(error) { try? await Task.sleep(for: .seconds(4)); if await reload() { launch = .ready; return } }
+                launch = .failed
+            } else { report(error) }
         }
     }
 
     @discardableResult
-    func reload(retry: Bool = true) async -> Bool {
+    func reload(retry: Bool = true, quiet: Bool = false) async -> Bool {
         // The Finance extension can lose the shared session while the app sleeps. Asked without one, the server answers
         // with nothing, which would look like an empty account.
         guard Backend.client.auth.currentSession != nil else { lostSession(); return false }
@@ -566,13 +607,16 @@ final class AppModel {
             apply(s, p)
             if let id = try? await Backend.client.auth.session.user.id.uuidString { SnapshotCache.save(s, p, for: id) }
             if let loaded = try? await repository.loadOrderItems() { orderItems = loaded; recompute() }
+            await settled()                                  // the widget and the watches below read the finished pass
             await pruneDuplicateWatches()
             return true
         } catch {
             if error is CancellationError { return false }                  // the caller went away; nothing to say
             log.error("reload failed: \(error.localizedDescription, privacy: .public)")
             // One quiet retry covers token-refresh clock skew ("JWT issued at future") and a dropped connection.
-            if retry { try? await Task.sleep(for: .seconds(2)); return await reload(retry: false) }
+            // Skew can outlast two seconds, so that case waits longer.
+            if retry { try? await Task.sleep(for: .seconds(Self.isClockSkew(error) ? 5 : 2)); return await reload(retry: false, quiet: quiet) }
+            if quiet || Self.isClockSkew(error) { return false }   // the next pull or the hourly refresh picks it up
             report(error)
             return false
         }
@@ -713,6 +757,7 @@ final class AppModel {
         fetchingItems.insert(ref); defer { fetchingItems.remove(ref) }
         do {
             guard let detail = try await AmazonSource.shared.readItems(for: ref) else { return false }
+            amazonContentsNeedSignIn = false
             orderItems[ref] = detail
             recompute()
             guard let userID = try? await Backend.client.auth.session.user.id.uuidString else { return true }
@@ -720,6 +765,8 @@ final class AppModel {
             return true
         } catch AmazonSource.Failure.signedOut {
             amazonLapsed = true
+        } catch AmazonSource.Failure.contentsNeedSignIn {
+            amazonContentsNeedSignIn = true
         } catch {
             log.error("amazon items failed for \(ref, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
@@ -752,6 +799,9 @@ final class AppModel {
             guard let ref = t.orderRef, needsReading(ref) else { continue }
             newest[ref] = max(newest[ref] ?? .distantPast, t.displayDate)
         }
+        // A background check can't get past Amazon's sign-in, so it doesn't knock on it every time. A check the user
+        // asked for still tries: within the hour after a sign-in the pages open.
+        if limit != nil, amazonContentsNeedSignIn { return }
         var refs = newest.keys.sorted { (newest[$0] ?? .distantPast) > (newest[$1] ?? .distantPast) }
         if let limit { refs = Array(refs.prefix(limit)) }
         guard !refs.isEmpty else { return }
@@ -760,14 +810,14 @@ final class AppModel {
         defer { amazonItemsTotal = 0; amazonItemsDone = 0 }
         var read = 0
         for ref in refs {
-            if Task.isCancelled || amazonLapsed { break }
+            if Task.isCancelled || amazonLapsed || amazonContentsNeedSignIn { break }
             if await fetchItems(ref: ref) { read += 1 }
             amazonItemsDone += 1
             try? await Task.sleep(for: .milliseconds(1500))         // a person's pace, not a crawler's
         }
         amazonItemsRead = read
         amazonItemsWanted = refs.count
-        amazonItemsFailure = read < refs.count ? AmazonSource.shared.lastItemFailure : nil
+        amazonItemsFailure = read < refs.count && !amazonContentsNeedSignIn ? AmazonSource.shared.lastItemFailure : nil
         log.info("amazon items: read \(read, privacy: .public) of \(refs.count, privacy: .public)")
     }
 
@@ -800,7 +850,7 @@ final class AppModel {
     /// Forgets the session and every order number it found. The charges themselves are untouched.
     func disconnectAmazon() async {
         await AmazonSource.shared.disconnect()
-        amazonConnected = false; amazonLapsed = false; amazonCheckedAt = nil
+        amazonConnected = false; amazonLapsed = false; amazonContentsNeedSignIn = false; amazonCheckedAt = nil
         for i in raw.indices where raw[i].orderRef != nil { raw[i].orderRef = nil }
         recompute()
         do { try await repository.clearOrderRefs() } catch { report(error) }
@@ -1058,6 +1108,7 @@ final class AppModel {
             }
         }
         _ = await reload(retry: false)
+        await settled()                                      // the widget is written when the pass lands; don't let iOS suspend before
     }
 
     /// True if any bank was actually asked; ones refreshed in the last 15 minutes are skipped and send nothing.
@@ -1317,12 +1368,42 @@ final class AppModel {
         await save(draft)
     }
 
+    // MARK: to sort
+
+    /// Recurring things Poise found that you haven't said what they are. None of them is listed as a subscription or a
+    /// bill in Leaks until you sort it: twice from the same shop is as often shopping as it is a plan.
+    var toSort: [RecurringStream] {
+        streams.filter { $0.kind != .income && settings.streamKinds[$0.id] == nil }.sorted { $0.lastSeen > $1.lastSeen }
+    }
+
+    func isSorted(_ s: RecurringStream) -> Bool { settings.streamKinds[s.id] != nil }
+
+    /// A whole deck's answers in one save — one write, so quick answers can't land out of order and undo each other.
+    /// `nil` = just a purchase (dismissed, never asked again).
+    func applySort(_ answers: [String: StreamKind?]) async {
+        guard !answers.isEmpty else { return }
+        var draft = settings
+        for (id, kind) in answers {
+            if let kind {
+                draft.streamKinds[id] = kind.rawValue
+                draft.dismissedStreams.removeAll { $0 == id }
+            } else {
+                draft.streamKinds[id] = nil
+                if !draft.dismissedStreams.contains(id) { draft.dismissedStreams.append(id) }
+            }
+        }
+        await save(draft)
+    }
+
     /// A stream bills like a plan when it isn't a burrito that happens to land monthly: anything but the everyday
     /// built-in categories (dining, fun, shopping, groceries, transport, health).
     func isPlanLike(_ s: RecurringStream) -> Bool {
+        Self.isPlanLike(s, categoryID: s.transactionIDs.last.flatMap { id in transactions.first { $0.id == id } }?.categoryID, categories: categories)
+    }
+
+    nonisolated static func isPlanLike(_ s: RecurringStream, categoryID: String?, categories: CategorySet) -> Bool {
         guard s.kind != .income else { return false }
         let everyday: Set<String> = ["dining", "fun", "shopping", "groceries", "transport", "health"]
-        let categoryID = s.transactionIDs.last.flatMap { id in transactions.first { $0.id == id } }?.categoryID
         let c = categories.resolve(categoryID)
         return !(c.builtIn && everyday.contains(c.id))
     }
@@ -1620,19 +1701,19 @@ final class AppModel {
     }
 
     /// A card statement inside the next two weeks that outweighs every other single outflow there.
-    private func statementInsights(now: Date) -> [Insight] {
+    nonisolated private static func statementInsights(accounts: [Account], cashflow: [CashflowDay], newCardsPay: CardPayment, now: Date) -> [Insight] {
         let cal = Calendar.current
         let today = cal.startOfDay(for: now)
         guard let end = cal.date(byAdding: .day, value: 13, to: today) else { return [] }
         let largestOther = cashflow.flatMap(\.lines).filter { $0.amount < 0 && !$0.name.hasSuffix(" statement") }.map { -$0.amount }.max() ?? 0
         return accounts.compactMap { a -> Insight? in
             guard let next = a.nextDue(now: now), next.date > today, next.date <= end,
-                  let amount = a.statementPayment(default: settings.newCardsPay), amount >= largestOther else { return nil }
+                  let amount = a.statementPayment(default: newCardsPay), amount >= largestOther else { return nil }
             let due = next.date
             let after = cashflow.first { cal.isDate($0.date, inSameDayAs: due) }?.balanceAfter
             let day = due.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
             let body: String
-            if let after, after >= 0 { body = "\((a.pays ?? settings.newCardsPay).title) leaves you \(after.money) ahead through payday — still fine, but it’s the biggest thing in these two weeks." }
+            if let after, after >= 0 { body = "\((a.pays ?? newCardsPay).title) leaves you \(after.money) ahead through payday — still fine, but it’s the biggest thing in these two weeks." }
             else if let after { body = "It leaves checking \((-after).money) short that day. Move that much across first, or pay the minimum." }
             else { body = "The biggest thing in these two weeks." }
             return Insight(id: "statement-\(a.id)-\(Repository.day.string(from: due))", kind: .statement, tone: (after ?? 0) < 0 ? .heads : .neutral,
@@ -1742,62 +1823,193 @@ final class AppModel {
         for i in raw.indices where raw[i].logoURL == nil { if let url = byKey[raw[i].merchantKey] { raw[i].logoURL = url } }
     }
 
+    /// Re-runs every engine. The work happens off the main thread — a year of rows is tens of milliseconds of date
+    /// math, which on the main thread is a stutter on Home every time anything changes — and the results land in one
+    /// go on the main actor. Calls that arrive while a pass is running fold into a single follow-up pass, so a burst
+    /// (a sync, twenty Amazon orders read in a row) costs two passes, not twenty.
     func recompute() {
         fillLogos()
-        guard hasLinkedBank else { verdict = nil; pace = nil; cashflow = []; insights = []; reviewCards = []; transactions = []; feed = []; streams = []; allStreams = []; endedStreams = []; priceItems = []; publishWidgetSnapshot(); return }
-        let now = Date.now
+        guard hasLinkedBank else {
+            computeGeneration += 1
+            verdict = nil; pace = nil; cashflow = []; insights = []; reviewCards = []; transactions = []; feed = []; feedDays = []; streams = []; allStreams = []; endedStreams = []; priceItems = []; publishWidgetSnapshot(); return
+        }
+        guard computeTask == nil else { recomputeAgain = true; return }
+        computeGeneration += 1
+        let generation = computeGeneration
+        let input = ComputeInput(raw: raw, orderItems: orderItems, accounts: accounts, settings: settings, categories: categories,
+                                 watches: watches, acknowledged: acknowledged, horizonDays: horizonDays, now: .now)
+        computeTask = Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { Self.compute(input) }.value
+            guard let self else { return }
+            self.computeTask = nil
+            if generation == self.computeGeneration { self.apply(result, watchesBefore: input.watches) }
+            if self.recomputeAgain { self.recomputeAgain = false; self.recompute() }
+        }
+    }
+
+    /// Waits for the pass in flight (and any it queued) — for callers that read the results straight after.
+    func settled() async {
+        while let task = computeTask { await task.value }
+    }
+
+    private func apply(_ r: Computed, watchesBefore: [Watch]) {
+        // Only handed to the views when something changed: a reassigned array redraws every row that reads it.
+        if r.transactions != transactions { transactions = r.transactions }
+        if r.feed != feed { feed = r.feed; feedDays = r.feedDays }
+        for (id, amount) in r.statements {
+            guard let i = accounts.firstIndex(where: { $0.id == id }) else { continue }
+            if accounts[i].statementAmount != amount || accounts[i].statementIsEstimate != (amount != nil) {
+                accounts[i].statementAmount = amount; accounts[i].statementIsEstimate = amount != nil
+            }
+        }
+        if r.allStreams != allStreams { allStreams = r.allStreams }
+        if r.streams != streams { streams = r.streams }
+        if r.endedStreams != endedStreams { endedStreams = r.endedStreams }
+        // Statuses the engine moved, applied by id: a watch added or removed while the pass ran stays as the user left it.
+        let evaluated = Dictionary(r.watches.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let merged = watches.map { w in watchesBefore.contains(w) ? (evaluated[w.id] ?? w) : w }
+        if merged != watches { watches = merged }
+        persistWatchChanges(from: watchesBefore)
+        refreshSince()
+        if r.cashflow != cashflow { cashflow = r.cashflow }
+        if r.priceItems != priceItems { priceItems = r.priceItems }
+        if r.insights != insights { insights = r.insights }
+        if r.fees != fees { fees = r.fees }
+        if r.reviewCards != reviewCards { reviewCards = r.reviewCards }
+        if r.verdict != verdict { verdict = r.verdict }
+        if r.pace != pace { pace = r.pace }
+        if pushStatus == .authorized || pushStatus == .provisional { Task { await scheduleLocal() } }
+        publishWidgetSnapshot()
+    }
+
+    struct ComputeInput: Sendable {
+        let raw: [PoiseKit.Transaction]
+        let orderItems: [String: AmazonOrderDetail]
+        let accounts: [Account]
+        let settings: Repository.Settings
+        let categories: CategorySet
+        let watches: [Watch]
+        let acknowledged: Set<String>
+        let horizonDays: Int
+        let now: Date
+    }
+
+    struct Computed: Sendable {
+        var transactions: [PoiseKit.Transaction] = []
+        var feed: [PoiseKit.Transaction] = []
+        var feedDays: [FeedDay] = []
+        var statements: [(String, Decimal?)] = []
+        var allStreams: [RecurringStream] = []
+        var streams: [RecurringStream] = []
+        var endedStreams: [RecurringStream] = []
+        var watches: [Watch] = []
+        var cashflow: [CashflowDay] = []
+        var priceItems: [PriceItem] = []
+        var insights: [Insight] = []
+        var fees: Anomalies.Fees = .init(total: 0, items: [])
+        var reviewCards: [ReviewCard] = []
+        var verdict: Verdict?
+        var pace: Pace?
+    }
+
+    /// Every engine, from a snapshot of the model. Pure: touches nothing but its input, so it can run on any thread.
+    nonisolated static func compute(_ input: ComputeInput) -> Computed {
+        var out = Computed()
+        let now = input.now, settings = input.settings, categories = input.categories
+        var accounts = input.accounts
         // A charge belongs to the day it was bought. The merchant's own order date beats the card's, which is the day
         // it shipped — or, on Apple Card, only the day it posted.
-        var all = raw
+        var all = input.raw
         for i in all.indices {
-            guard let ref = all[i].orderRef, let placed = orderItems[ref]?.placed else { continue }
+            guard let ref = all[i].orderRef, let placed = input.orderItems[ref]?.placed else { continue }
             all[i].purchasedDate = placed
         }
         all = TransferDetector.pair(all, accounts: accounts)
         all = RefundMatcher.match(all)
-        transactions = all
-        feed = TransferDetector.collapsed(all)
+        out.transactions = all
+        out.feed = TransferDetector.collapsed(all)
+        out.feedDays = FeedDay.group(out.feed)
         // Cards whose provider gives a due date but no statement balance (Apple Card) get one rebuilt from their rows.
         for i in accounts.indices where accounts[i].role == .credit && (accounts[i].statementAmount == nil || accounts[i].statementIsEstimate) {
             accounts[i].statementAmount = StatementEstimator.statement(for: accounts[i], transactions: all)
             accounts[i].statementIsEstimate = accounts[i].statementAmount != nil
+            out.statements.append((accounts[i].id, accounts[i].statementAmount))
         }
         let rows = all.filter { !$0.excluded }                       // "leave it out": in the feed, out of every number
-        allStreams = RecurringDetector.detect(rows, now: now, categories: categories).map { s in
+        out.allStreams = RecurringDetector.detect(rows, now: now, categories: categories).map { s in
             var s = s
             if let k = settings.streamKinds[s.id].flatMap(StreamKind.init(rawValue:)), s.kind != .income { s.kind = k }   // re-filed by hand
             return s
         }
         let dismissed = Set(settings.dismissedStreams)
-        streams = allStreams.filter { !dismissed.contains($0.id) && !$0.isEnded && settings.cancelledStreams[$0.id] == nil }
-        endedStreams = allStreams.filter { !dismissed.contains($0.id) && $0.kind != .income && ($0.isEnded || settings.cancelledStreams[$0.id] != nil) }
+        let streams = out.allStreams.filter { !dismissed.contains($0.id) && !$0.isEnded && settings.cancelledStreams[$0.id] == nil }
+        out.streams = streams
+        out.endedStreams = out.allStreams.filter { !dismissed.contains($0.id) && $0.kind != .income && ($0.isEnded || settings.cancelledStreams[$0.id] != nil) }
             .sorted { (settings.cancelledStreams[$0.id] ?? $0.endedAt ?? .distantPast) > (settings.cancelledStreams[$1.id] ?? $1.endedAt ?? .distantPast) }
-        let before = watches
-        watches = WatchEngine.evaluate(watches, transactions: all, now: now)
-        persistWatchChanges(from: before)
-        refreshSince()
-        let input = VerdictInput(accounts: accounts, transactions: rows, streams: streams, now: now, nextPayday: settings.paydayOverride,
-                                 keptTarget: settings.keptTarget ?? 0.2, committedSavings: settings.committedSavings, categories: categories, newCardsPay: settings.newCardsPay)
-        let v = VerdictEngine.verdict(for: input)
+        let watches = WatchEngine.evaluate(input.watches, transactions: all, now: now)
+        out.watches = watches
+        let verdictInput = VerdictInput(accounts: accounts, transactions: rows, streams: streams, now: now, nextPayday: settings.paydayOverride,
+                                        keptTarget: settings.keptTarget ?? 0.2, committedSavings: settings.committedSavings, categories: categories, newCardsPay: settings.newCardsPay)
+        var v = VerdictEngine.verdict(for: verdictInput)
+        #if DEBUG
+        if CommandLine.arguments.contains("-ahead-demo") {
+            // A full picture to lay the bar and waterfall out against; the sample data has nothing due before payday.
+            let cal = Calendar.current, d = { (n: Int) in cal.date(byAdding: .day, value: n, to: cal.startOfDay(for: now))! }
+            let steps: [AheadStep] = [
+                .init(kind: .inFlight, name: "Barclays", date: d(0), amount: -209.21),
+                .init(kind: .income, name: "Deposit", date: d(3), amount: 8.24),
+                .init(kind: .card, name: "Prime Visa", date: d(8), amount: -4386.45),
+                .init(kind: .bill, name: "Rent", date: d(10), amount: -2400),
+                .init(kind: .card, name: "Robinhood Credit Card", date: d(12), amount: -2723.58),
+                .init(kind: .card, name: "Barclays Cashforward Mastercard", date: d(13), amount: -812.40),
+                .init(kind: .bill, name: "Comcast", date: d(12), amount: -540),
+                .init(kind: .savings, name: "Savings", date: nil, amount: -2500),
+            ]
+            let start: Decimal = 20839.81
+            let end = steps.reduce(start) { $0 + $1.amount }
+            let b = AheadBreakdown(start: start, pending: 6630, accounts: ["Chase ••7870", "Apple Cash"], steps: steps, afterPayday: [("Apple Card", d(16))])
+            v = Verdict(status: v.status, ahead: Ahead(amount: end, through: d(13), crunch: nil, breakdown: b), kept: v.kept)
+        }
+        #endif
         let p = PaceEngine.pace(transactions: rows, streams: streams, now: now, categories: categories)
-        cashflow = CashflowEngine.nextDays(horizonDays, accounts: accounts, streams: streams, transactions: rows, now: now, newCardsPay: settings.newCardsPay)
-        let ranked = InsightEngine.rank(.init(verdict: v, pace: p, streams: streams, transactions: rows, now: now, acknowledged: acknowledged, dupMuted: Set(settings.dupMuted)))
+        let cashflow = CashflowEngine.nextDays(input.horizonDays, accounts: accounts, streams: streams, transactions: rows, now: now, newCardsPay: settings.newCardsPay)
+        out.cashflow = cashflow
+        let ranked = InsightEngine.rank(.init(verdict: v, pace: p, streams: streams, transactions: rows, now: now, acknowledged: input.acknowledged, dupMuted: Set(settings.dupMuted)))
         let tracked = Set(watches.filter { $0.kind == .price && $0.status.isOpen }.map(\.matcher))
-        priceItems = PriceTracker.items(in: all, streams: allStreams.filter { !dismissed.contains($0.id) && isPlanLike($0) }, now: now).map { var i = $0; i.tracked = tracked.contains(i.id); return i }
+        let byID = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let planLike = out.allStreams.filter { !dismissed.contains($0.id) && isPlanLike($0, categoryID: $0.transactionIDs.last.flatMap { byID[$0] }?.categoryID, categories: categories) }
+        out.priceItems = PriceTracker.items(in: all, streams: planLike, now: now).map { var i = $0; i.tracked = tracked.contains(i.id); return i }
         let overspent = settings.watchedCategories.compactMap { id -> Insight? in
             guard let h = CategoryHistoryEngine.history(categoryID: id, transactions: all, now: now, categories: categories) else { return nil }
             return CategoryHistoryEngine.overspendInsight(categoryID: id, name: categories.resolve(id).name, history: h, now: now)
         }
-        let leakInsights = Cancellations.chargedAfterCancel(streams: allStreams, cancelled: settings.cancelledStreams, transactions: rows) + Cancellations.returned(streams: streams, now: now) + overspent
-        let watchInsights = (leakInsights + WatchEngine.insights(watches, transactions: rows, now: now) + statementInsights(now: now) + PriceTracker.insights(priceItems, now: now)).filter { !acknowledged.contains($0.id) }
-        insights = (ranked + watchInsights).sorted { $0.rank < $1.rank }
-        fees = Anomalies.feesYearToDate(rows, now: now)
-        reviewCards = WeeklyReview.cards(transactions: rows, streams: streams, insights: insights, cashflow: cashflow, verdict: v, now: now, categories: categories)
-        if pushStatus == .authorized || pushStatus == .provisional { Task { await scheduleLocal() } }
+        let leakInsights = Cancellations.chargedAfterCancel(streams: out.allStreams, cancelled: settings.cancelledStreams, transactions: rows) + Cancellations.returned(streams: streams, now: now) + overspent
+        let statements = statementInsights(accounts: accounts, cashflow: cashflow, newCardsPay: settings.newCardsPay, now: now)
+        let watchInsights = (leakInsights + WatchEngine.insights(watches, transactions: rows, now: now) + statements + PriceTracker.insights(out.priceItems, now: now)).filter { !input.acknowledged.contains($0.id) }
+        out.insights = (ranked + watchInsights).sorted { $0.rank < $1.rank }
+        out.fees = Anomalies.feesYearToDate(rows, now: now)
+        out.reviewCards = WeeklyReview.cards(transactions: rows, streams: streams, insights: out.insights, cashflow: cashflow, verdict: v, now: now, categories: categories)
         // Anomalies count toward the status rule, so the verdict is finalized after ranking.
-        let anomalies = insights.filter { [.duplicate, .fee, .priceUp, .watchTriggered, .refundOverdue, .priceMoved, .cancelledCharge].contains($0.kind) }.count
-        verdict = Verdict(status: VerdictEngine.status(ahead: v.ahead, kept: v.kept, target: input.keptTarget, anomalies: anomalies), ahead: v.ahead, kept: v.kept)
-        publishWidgetSnapshot()
-        pace = p
+        let anomalies = out.insights.filter { [.duplicate, .fee, .priceUp, .watchTriggered, .refundOverdue, .priceMoved, .cancelledCharge].contains($0.kind) }.count
+        out.verdict = Verdict(status: VerdictEngine.status(ahead: v.ahead, kept: v.kept, target: verdictInput.keptTarget, anomalies: anomalies), ahead: v.ahead, kept: v.kept)
+        out.pace = p
+        return out
+    }
+}
+
+/// One day of the feed: its rows, newest first, and what was spent that day.
+struct FeedDay: Identifiable, Equatable {
+    let id: Date
+    let rows: [PoiseKit.Transaction]
+    let total: Decimal
+
+    static func group(_ rows: [PoiseKit.Transaction]) -> [FeedDay] {
+        let cal = Calendar.current
+        let groups = Dictionary(grouping: rows) { cal.startOfDay(for: $0.displayDate) }
+        return groups.keys.sorted(by: >).map { day in
+            let rows = groups[day]!.sorted { $0.displayDate > $1.displayDate }
+            let total = rows.filter { ($0.kind == .spend || $0.kind == .untracked) && !$0.excluded }.reduce(Decimal(0)) { $0 + $1.amount }
+            return FeedDay(id: day, rows: rows, total: total)
+        }
     }
 }
