@@ -17,7 +17,9 @@ private let log = Logger(subsystem: "com.koliokolev.poise", category: "amazon")
 final class AmazonSource: NSObject {
     static let shared = AmazonSource()
 
-    enum Failure: Error { case signedOut, timedOut }
+    /// `contentsNeedSignIn` is narrower than `signedOut`: Amazon only opens order pages for about an hour after a sign-in,
+    /// while the payments page stays open for weeks. Order numbers keep arriving; only what was in them waits.
+    enum Failure: Error { case signedOut, timedOut, contentsNeedSignIn }
 
     /// Amazon's payments page only exists on the desktop site — a phone is redirected to a plain order list — so the
     /// read asks for the desktop one. Signing in stays on the phone site, where the form is a comfortable size.
@@ -99,6 +101,12 @@ final class AmazonSource: NSObject {
     var hasLapsed: Bool {
         get { UserDefaults.standard.bool(forKey: Key.lapsed) }
         set { UserDefaults.standard.set(newValue, forKey: Key.lapsed) }
+    }
+
+    /// Amazon wanted a fresh sign-in before it would show an order's contents. Cleared by the next order read.
+    var contentsNeedSignIn: Bool {
+        get { UserDefaults.standard.bool(forKey: "amazonContentsNeedSignIn") }
+        set { UserDefaults.standard.set(newValue, forKey: "amazonContentsNeedSignIn") }
     }
 
     var lastChecked: Date? {
@@ -270,8 +278,11 @@ final class AmazonSource: NSObject {
         for _ in 0 ..< 40 {
             text = await innerText()
             if isOrderPage(text) && text.contains("Sold by") { break }
-            // A form that stays, not a sign-in address passed through on the way to the order.
-            if await asksForCredentials(reader) { asked += 1 } else { asked = 0 }
+            // A form that stays, not a sign-in address passed through on the way to the order. Amazon's step-up page
+            // (`max_auth_age`) doesn't always draw a form the reader can see, so staying on it counts too.
+            let address = reader.url?.absoluteString ?? ""
+            let stepUp = address.contains("/ap/signin") && address.contains("max_auth_age")
+            if await asksForCredentials(reader) || stepUp { asked += 1 } else { asked = 0 }
             if asked >= 4 { readerAtSignIn = true; break }
             try? await Task.sleep(for: .milliseconds(500))
         }
@@ -295,9 +306,11 @@ final class AmazonSource: NSObject {
         // The reader is the one that opened the order, so it's the one that says whether Amazon wants a sign-in.
         if result == nil, readerAtSignIn {
             if refreshing, await refreshSession() { return try await readItems(for: orderID, refreshing: false) }
-            hasLapsed = true; throw Failure.signedOut
+            // Not a sign-out: the payments page is still open, so order numbers carry on. Only the contents wait for
+            // the user, and the sign-in sheet opens on this order so that's the page they get through.
+            contentsNeedSignIn = true; throw Failure.contentsNeedSignIn
         }
-        if result != nil { challengeOrder = nil }
+        if result != nil { challengeOrder = nil; contentsNeedSignIn = false }
         return result
     }
 
@@ -392,6 +405,7 @@ final class AmazonSource: NSObject {
         await store.removeData(ofTypes: types, for: amazon)
         isConnected = false
         hasLapsed = false
+        contentsNeedSignIn = false
         lastChecked = nil
         ordersRead = 0
         pagesRead = 0
