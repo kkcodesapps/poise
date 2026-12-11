@@ -120,6 +120,7 @@ struct AmazonConnectView: View {
             guard settled >= 2 else { continue }
             // Signed in — which was the only part needing them. The read is handed to the model and the sheet gets out
             // of the way; Home carries the progress from here.
+            model.amazonContentsNeedSignIn = false          // just signed in: the hour starts now
             model.startAmazonSweep()
             dismiss()
             return
@@ -231,15 +232,17 @@ struct AmazonConnectionView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
+                // Figma §45. A real sign-out stops the order numbers too, so it's the warning; contents waiting on a
+                // fresh sign-in is ordinary — Amazon does it to everyone within the hour — so it's only information.
                 if model.amazonLapsed {
-                    Card(padding: Theme.Spacing.s16) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Amazon signed you out").font(Theme.Font.headline).foregroundStyle(Theme.Text.primary)
-                            Text("It asks for a fresh sign-in roughly every hour, so a later check stops part way. Sign in again and the rest fills in.")
-                                .font(Theme.Font.footnote).foregroundStyle(Theme.Text.secondary)
-                        }
-                    }
-                    .padding(.horizontal, Theme.Spacing.s16).padding(.top, Theme.Spacing.s16)
+                    notice(icon: "exclamationmark.triangle", tint: Theme.Status.track, background: Theme.Status.trackBg,
+                           title: "Amazon signed you out",
+                           body: model.amazonUnmatchedSince.map { "Charges since \($0.formatted(.dateTime.month(.abbreviated).day())) have no order yet. Sign in again and they fill in." }
+                               ?? "New Amazon charges won't get their order until you sign in again.")
+                } else if contentsWaiting {
+                    notice(icon: "info.circle", tint: Theme.Accent.default, background: Theme.Accent.subtle,
+                           title: "\(ordersLabel(model.amazonContentsWaiting)) still need\(model.amazonContentsWaiting == 1 ? "s" : "") \(model.amazonContentsWaiting == 1 ? "its" : "their") contents",
+                           body: "Amazon only shows what was in an order for about an hour after you sign in. Sign in and Poise reads them straight away.")
                 }
                 SectionHeader(title: "Connection")
                 Card {
@@ -250,10 +253,10 @@ struct AmazonConnectionView: View {
                     row("Charges with an order", "\(model.amazonMatched) of \(model.amazonCharges)")
                     RowDivider()
                     row("Orders seen", model.amazonOrdersRead == 0 ? "None yet" : "\(model.amazonOrdersRead) across \(model.amazonPagesRead) pages")
-                    if model.amazonItemsWanted > 0 {
+                    if model.amazonOrderCount > 0 {
                         RowDivider()
                         // The two phases fail for different reasons, so each reports its own result.
-                        row("Contents read", "\(model.amazonItemsRead) of \(model.amazonItemsWanted)")
+                        row("Contents read", "\(model.amazonOrderCount - model.amazonContentsWaiting) of \(model.amazonOrderCount)")
                         if let why = model.amazonItemsFailure {
                             Text(why).font(Theme.Font.caption).foregroundStyle(Theme.Text.tertiary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -268,6 +271,9 @@ struct AmazonConnectionView: View {
                 .padding(.horizontal, Theme.Spacing.s16)
                 VStack(spacing: Theme.Spacing.s12) {
                     if model.amazonConnected, !model.amazonLapsed {
+                        if contentsWaiting, !model.amazonReading {
+                            Button("Sign in to read \(ordersLabel(model.amazonContentsWaiting))") { signIn = true }.buttonStyle(.primary)
+                        }
                         // Always a catch-up read: it walks back to the oldest charge still missing an order, so a
                         // connection that fell behind is one tap from whole.
                         Button(model.amazonReading ? "Checking…" : "Check now") { Task { await model.syncAmazon(deep: true) } }
@@ -290,7 +296,7 @@ struct AmazonConnectionView: View {
                     }
                 }
                 .padding(.horizontal, Theme.Spacing.s16).padding(.top, Theme.Spacing.s16)
-                Text("Poise reads one page — the amount, date and order number of your Amazon charges. Disconnecting forgets the session and every order number with it. Your charges stay exactly as they are.")
+                Text("Order numbers come from Amazon's payments page, which stays open for weeks. What was in each order comes from Your Orders, which Amazon only shows for about an hour after you sign in, so Poise reads it then. Disconnecting forgets the session and every order number with it.")
                     .font(Theme.Font.caption).foregroundStyle(Theme.Text.tertiary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, Theme.Spacing.s16).padding(.top, Theme.Spacing.s8)
@@ -300,7 +306,7 @@ struct AmazonConnectionView: View {
         .background(Theme.Bg.base)
         .navigationTitle("Amazon")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $signIn) { AmazonConnectView(startSignedOut: model.amazonLapsed) }
+        .sheet(isPresented: $signIn) { AmazonConnectView(startSignedOut: model.amazonLapsed || model.amazonContentsNeedSignIn) }
         .confirmationDialog("Disconnect Amazon?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
             Button("Disconnect", role: .destructive) { Task { await model.disconnectAmazon() } }
         } message: {
@@ -311,6 +317,26 @@ struct AmazonConnectionView: View {
     private var backTo: String {
         guard let back = model.amazonReadingBackTo else { return "Reading your Amazon orders…" }
         return "Back to \(back.formatted(.dateTime.month(.abbreviated).day())) so far"
+    }
+
+    private var contentsWaiting: Bool {
+        model.amazonConnected && model.amazonContentsNeedSignIn && model.amazonContentsWaiting > 0
+    }
+
+    private func ordersLabel(_ n: Int) -> String { n == 1 ? "1 order" : "\(n) orders" }
+
+    private func notice(icon: String, tint: Color, background: Color, title: String, body: String) -> some View {
+        HStack(alignment: .top, spacing: Theme.Spacing.s12) {
+            Image(systemName: icon).font(.system(size: 17, weight: .medium)).foregroundStyle(tint).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(Theme.Font.subheadStrong).foregroundStyle(Theme.Text.primary)
+                Text(body).font(Theme.Font.footnote).foregroundStyle(Theme.Text.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(Theme.Spacing.s12).padding(.horizontal, 4)
+        .background(background, in: RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
+        .padding(.horizontal, Theme.Spacing.s16).padding(.top, Theme.Spacing.s16)
     }
 
     private func row(_ label: String, _ value: String) -> some View {
