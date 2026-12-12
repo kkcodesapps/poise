@@ -139,7 +139,7 @@ struct HomeView: View {
                     }
                     if !model.openWatches.isEmpty { WatchingCard().padding(.top, Theme.Spacing.s8) }
                     if model.looksLinked {
-                        Feed(transactions: model.feed, accounts: model.accounts, today: model.today) { model.selectedTransaction = $0 }
+                        Feed(days: model.feedDays, accounts: model.accounts, today: model.today) { model.selectedTransaction = $0 }
                     }
                 }
                 .padding(.horizontal, Theme.Spacing.s16)
@@ -236,11 +236,20 @@ struct VerdictCard: View {
     var linking = false
     var onLink: () -> Void = {}
     var onInsight: (Insight) -> Void = { _ in }
+    @State private var showWorking = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.s16) {
             if let verdict { filled(verdict) } else { empty }
         }
+        .sheet(isPresented: $showWorking) {
+            if let ahead = verdict?.ahead, let b = ahead.breakdown { AheadSheet(ahead: ahead, breakdown: b) }
+        }
+        #if DEBUG
+        .task(id: verdict?.ahead.breakdown != nil) {
+            if verdict?.ahead.breakdown != nil, CommandLine.arguments.contains("-ahead-sheet") { showWorking = true }
+        }
+        #endif
         .padding(Theme.Spacing.s20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.Bg.elevated, in: RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous))
@@ -265,28 +274,17 @@ struct VerdictCard: View {
         HStack { StatusPill(status: verdict.status); Spacer() }
         Text(verdict.sentence).font(Theme.Font.verdictLG).foregroundStyle(Theme.Text.primary)
         HStack(alignment: .top, spacing: Theme.Spacing.s16) {
-            stat("AHEAD", value: verdict.ahead.amount.money, color: verdict.ahead.amount < 0 ? Theme.Status.heads : Theme.Text.primary,
-                 sub: verdict.ahead.crunch.map { "short on \($0.date.formatted(.dateTime.month(.abbreviated).day()))" } ?? "through \(verdict.ahead.through.formatted(.dateTime.weekday(.abbreviated))) · payday")
-            stat("KEPT", value: verdict.kept.onPacePercent.percent, color: verdict.status == .goodShape ? Theme.Status.good : verdict.status == .onTrack ? Theme.Status.track : Theme.Text.primary,
-                 sub: "on pace · \(verdict.kept.keptSoFar.money) so far")
-        }
-        Divider().overlay(Theme.Border.subtle)
-        if let insight {
-            Button { onInsight(insight) } label: {
-                HStack(spacing: Theme.Spacing.s12) {
-                    IconCircle(symbol: insight.kind.symbol, size: 32, fill: insight.tone.background, color: insight.tone.color)
-                    Text(insight.title).font(Theme.Font.verdictMD).foregroundStyle(Theme.Text.primary).multilineTextAlignment(.leading)
-                    Spacer(minLength: 8)
-                    Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.Text.tertiary)
-                }
+            Button { if verdict.ahead.breakdown != nil { showWorking = true } } label: {
+                stat("AHEAD", value: verdict.ahead.amount.money, color: verdict.ahead.amount < 0 ? Theme.Status.heads : Theme.Text.primary,
+                     sub: verdict.ahead.crunch.map { "short on \($0.date.formatted(.dateTime.month(.abbreviated).day()))" } ?? "through \(verdict.ahead.through.formatted(.dateTime.weekday(.abbreviated))) · payday")
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-        } else {
-            HStack(spacing: Theme.Spacing.s12) {
-                IconCircle(symbol: "checkmark", size: 32, fill: Theme.Status.goodBg, color: Theme.Status.good)
-                Text("Nothing needs a look right now.").font(Theme.Font.verdictMD).foregroundStyle(Theme.Text.secondary)
-                Spacer(minLength: 8)
-            }
+            stat("KEPT", value: verdict.kept.onPacePercent.percent, color: verdict.status == .goodShape ? Theme.Status.good : verdict.status == .onTrack ? Theme.Status.track : Theme.Text.primary,
+                 sub: "\(verdict.kept.projectedKept >= 0 ? "+" : "−")\(abs(verdict.kept.projectedKept).money) by \(monthEndLabel())")   // growth on top of what you have, not a balance
+        }
+        if let b = verdict.ahead.breakdown, b.start > 0 {
+            AheadMoneyLine(ahead: verdict.ahead, breakdown: b) { showWorking = true }
         }
     }
 
@@ -301,34 +299,55 @@ struct VerdictCard: View {
 }
 
 /// The feed: newest first, grouped by the day the user actually paid. Transfers and refunds are shown, never counted.
+/// Drawn a page at a time — the first screenful straight away, the next as the bottom comes into view — so a year of
+/// history never lands on Home in one go.
 struct Feed: View {
-    let transactions: [PoiseKit.Transaction]
+    let days: [FeedDay]
     let accounts: [Account]
     /// Passed in rather than read from the clock, so every header re-draws when the day rolls over.
     var today: Date = Calendar.current.startOfDay(for: .now)
     var onSelect: (PoiseKit.Transaction) -> Void = { _ in }
 
-    private var days: [(Date, [PoiseKit.Transaction])] {
-        let cal = Calendar.current
-        let groups = Dictionary(grouping: transactions) { cal.startOfDay(for: $0.displayDate) }
-        return groups.keys.sorted(by: >).map { ($0, groups[$0]!.sorted { $0.displayDate > $1.displayDate }) }
+    static let page = 60
+    @State private var limit = Feed.page
+
+    init(days: [FeedDay], accounts: [Account], today: Date = Calendar.current.startOfDay(for: .now), onSelect: @escaping (PoiseKit.Transaction) -> Void = { _ in }) {
+        self.days = days; self.accounts = accounts; self.today = today; self.onSelect = onSelect
+    }
+
+    init(transactions: [PoiseKit.Transaction], accounts: [Account], today: Date = Calendar.current.startOfDay(for: .now), onSelect: @escaping (PoiseKit.Transaction) -> Void = { _ in }) {
+        self.init(days: FeedDay.group(transactions), accounts: accounts, today: today, onSelect: onSelect)
+    }
+
+    /// Whole days only, so a day's total never sits over half its rows.
+    private var shown: ArraySlice<FeedDay> {
+        var count = 0, end = 0
+        while end < days.count, count < limit { count += days[end].rows.count; end += 1 }
+        return days.prefix(end)
     }
 
     var body: some View {
+        let shown = shown
+        let accountByID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         LazyVStack(spacing: 0) {
-            if transactions.isEmpty {
+            if days.isEmpty {
                 EmptyStateView(symbol: "bolt", title: "Your feed starts here", body: "Every charge, the day you paid it. Transfers and refunds shown, never counted as spending.")
             }
-            ForEach(days, id: \.0) { day, rows in
-                DayHeader(day: day, total: rows.filter { ($0.kind == .spend || $0.kind == .untracked) && !$0.excluded }.reduce(0) { $0 + $1.amount }, today: today)
+            ForEach(shown) { day in
+                DayHeader(day: day.id, total: day.total, today: today)
                 Card {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { i, t in
-                        Button { onSelect(t) } label: { TransactionRowView(transaction: t, account: accounts.first { $0.id == t.accountID }) }
+                    ForEach(Array(day.rows.enumerated()), id: \.element.id) { i, t in
+                        Button { onSelect(t) } label: { TransactionRowView(transaction: t, account: accountByID[t.accountID]) }
                             .buttonStyle(.plain)
                             .contextMenu { RowContextMenu(transaction: t) }
-                        if i < rows.count - 1 { RowDivider() }
+                        if i < day.rows.count - 1 { RowDivider() }
                     }
                 }
+            }
+            if shown.count < days.count {
+                // Comes into view a little before the end of what's drawn, so the next page is ready by the time it's reached.
+                ProgressView().frame(maxWidth: .infinity).padding(.vertical, Theme.Spacing.s16)
+                    .onAppear { limit += Feed.page }
             }
         }
     }
@@ -476,4 +495,10 @@ struct RowContextMenu: View {
         Button("Change category", systemImage: "slider.horizontal.3") { model.selectedTransaction = transaction }
         if transaction.kind != .transfer { Button("Not spending", systemImage: "minus") { Task { await model.correct(transaction, kind: .transfer, categoryID: nil, always: false) } } }
     }
+}
+
+/// "Dec 31": the day KEPT's forecast lands.
+fileprivate func monthEndLabel(_ now: Date = .now, calendar cal: Calendar = .current) -> String {
+    let end = cal.dateInterval(of: .month, for: now).flatMap { cal.date(byAdding: .day, value: -1, to: $0.end) } ?? now
+    return end.formatted(.dateTime.month(.abbreviated).day())
 }

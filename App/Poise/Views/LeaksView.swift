@@ -5,16 +5,21 @@ import PoiseKit
 struct LeaksView: View {
     @Environment(AppModel.self) private var model
     @State private var undo: PendingUndo?
+    /// The pile as it stood when you opened it — a snapshot, so answers don't reshuffle the cards under you.
+    @State private var deck: Deck?
+    struct Deck: Identifiable { let id = UUID(); let streams: [RecurringStream] }
 
     struct PendingUndo { let id = UUID(); let message: String; let revert: @MainActor () async -> Void }
 
-    private var subscriptions: [RecurringStream] { model.streams.filter { $0.kind == .subscription } }
+    // Only what you've sorted is listed as a subscription or a bill; new finds wait in To sort.
+    private var sorted: [RecurringStream] { model.streams.filter { model.isSorted($0) } }
+    private var subscriptions: [RecurringStream] { sorted.filter { $0.kind == .subscription } }
     private var monthly: Decimal { subscriptions.reduce(0) { $0 + monthlyEquivalent($1) } }
-    private var bills: [RecurringStream] { model.streams.filter { $0.kind == .bill } }
+    private var bills: [RecurringStream] { sorted.filter { $0.kind == .bill } }
     private var billsMonthly: Decimal { bills.reduce(0) { $0 + monthlyEquivalent($1) } }
-    private var priceUps: [RecurringStream] { model.streams.filter { $0.priceWentUp && $0.kind != .income } }
+    private var priceUps: [RecurringStream] { sorted.filter { $0.priceWentUp && $0.kind != .income } }
     private var renewals: [RecurringStream] {
-        model.streams.filter { $0.cadence == .annual && (Calendar.current.dateComponents([.day], from: .now, to: $0.nextExpected).day ?? 99) <= 30 }
+        sorted.filter { $0.cadence == .annual && (Calendar.current.dateComponents([.day], from: .now, to: $0.nextExpected).day ?? 99) <= 30 }
     }
     private var leakInsights: [Insight] { model.insights.filter { [.cancelledCharge, .streamReturned, .duplicate, .fee, .priceMoved].contains($0.kind) } }
 
@@ -25,6 +30,8 @@ struct LeaksView: View {
                     if !model.looksLinked {
                         EmptyStateView(symbol: "drop", title: "Leaks show up here", body: "Link a bank and Poise will find subscriptions, price changes, renewals and fees.")
                     } else {
+                        let pile = model.toSort
+                        if !pile.isEmpty { sortRow(pile).padding(.horizontal, Theme.Spacing.s16).padding(.top, Theme.Spacing.s4).padding(.bottom, Theme.Spacing.s8) }
                         Grid(horizontalSpacing: 8, verticalSpacing: 8) {
                             GridRow {
                                 tile("SUBSCRIPTIONS", value: monthly.money + "/mo")
@@ -68,7 +75,10 @@ struct LeaksView: View {
                         }
                         SectionHeader(title: subscriptions.isEmpty ? "Subscriptions" : "Subscriptions · \(monthly.money)/mo")
                         if subscriptions.isEmpty {
-                            Card { EmptyStateView(symbol: "arrow.clockwise", title: "No subscriptions found yet", body: "Poise needs at least two charges from the same place to call something recurring.") }.padding(.horizontal, Theme.Spacing.s16)
+                            Card {
+                                if model.toSort.isEmpty { EmptyStateView(symbol: "arrow.clockwise", title: "No subscriptions found yet", body: "Poise needs at least two charges from the same place to call something recurring.") }
+                                else { EmptyStateView(symbol: "rectangle.stack", title: "Nothing sorted yet", body: "Sort what Poise found and your subscriptions show up here.") }
+                            }.padding(.horizontal, Theme.Spacing.s16)
                         } else {
                             list(subscriptions.sorted { $0.amount > $1.amount })
                         }
@@ -122,6 +132,10 @@ struct LeaksView: View {
             }
             .sensoryFeedback(.success, trigger: undo?.id) { _, new in new != nil }
             .navigationTitle("Leaks")
+            .fullScreenCover(item: $deck) { SortDeckView(deck: $0.streams) }
+            #if DEBUG
+            .task { if CommandLine.arguments.contains("-sort-deck"), !model.toSort.isEmpty { try? await Task.sleep(for: .seconds(1)); deck = Deck(streams: model.toSort) } }
+            #endif
         }
     }
 
@@ -164,15 +178,28 @@ struct LeaksView: View {
         .padding(.horizontal, Theme.Spacing.s16)
     }
 
-    private func monthlyEquivalent(_ s: RecurringStream) -> Decimal {
-        switch s.cadence {
-        case .weekly: (s.amount * 52 / 12).roundedToCents
-        case .biweekly: (s.amount * 26 / 12).roundedToCents
-        case .semimonthly: s.amount * 2
-        case .monthly: s.amount
-        case .quarterly: (s.amount / 3).roundedToCents
-        case .annual: (s.amount / 12).roundedToCents
+    private func monthlyEquivalent(_ s: RecurringStream) -> Decimal { s.monthlyEquivalent }
+
+    /// The pile: how many found things are waiting for you to say what they are. Tap to go through them one by one.
+    private func sortRow(_ pile: [RecurringStream]) -> some View {
+        Button { deck = Deck(streams: pile) } label: {
+            HStack(spacing: 14) {
+                SortPileGlyph(count: pile.count)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(pile.count) \(pile.count == 1 ? "charge" : "charges") to sort").font(Theme.Font.headline).foregroundStyle(Theme.Text.primary)
+                    Text("Subscription, bill, or just shopping? \(pile.count <= 12 ? "About a minute." : "A couple of minutes.")")
+                        .font(Theme.Font.footnote).foregroundStyle(Theme.Text.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.Text.tertiary)
+            }
+            .padding(Theme.Spacing.s16)
+            .background(Theme.Bg.elevated, in: RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous).strokeBorder(Theme.Border.subtle))
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityHint("Opens them one at a time")
     }
 }
 
