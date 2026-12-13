@@ -5,7 +5,6 @@ import PoiseKit
 struct WhereView: View {
     @Environment(AppModel.self) private var model
     @State private var selectedSlice: Date?
-    @State private var showAllRows = false
     /// Which page of the month card is showing: 0 the calendar, 1 the week bars.
     @State private var monthPage: Int? = 0
     /// The calendar's height, so the weeks page matches it and nothing below jumps on a swipe.
@@ -40,8 +39,8 @@ struct WhereView: View {
             .background(Theme.Bg.base)
             .navigationTitle("Where")
             .navigationDestination(for: String.self) { id in CategoryDetailView(categoryID: id) }
-            .onChange(of: model.wherePeriod) { _, _ in selectedSlice = nil; showAllRows = false }
-            .onChange(of: model.whereWindow) { _, _ in selectedSlice = nil; showAllRows = false }
+            .onChange(of: model.wherePeriod) { _, _ in selectedSlice = nil }
+            .onChange(of: model.whereWindow) { _, _ in selectedSlice = nil }
             .onChange(of: monthPage) { _, _ in selectedSlice = nil }
             #if DEBUG
             // `-month-page 1` opens the month card on its weeks page (screenshots).
@@ -323,15 +322,12 @@ struct WhereView: View {
         .padding(.horizontal, Theme.Spacing.s16)
     }
 
-    /// The categories against usual, biggest gap first. The rest fold away unless folding would hide just one.
+    /// Every category against usual, biggest gap first. Nothing folds away, so nothing gets overlooked.
     private func usualRows(_ b: Breakdown, _ usual: UsualMonth) -> some View {
-        let ranked = usual.ranked(b.rows)
-        let folds = ranked.count > 7
-        let shown = folds && !showAllRows ? Array(ranked.prefix(6)) : ranked
-        let hidden = ranked.dropFirst(shown.count)
+        let shown = usual.ranked(b.rows)
         let scale = NSDecimalNumber(decimal: usual.scale(b.rows)).doubleValue
         return Card {
-            if ranked.isEmpty { EmptyStateView(symbol: "chart.bar.doc.horizontal", title: "Nothing spent", body: "No charges landed in this period.") }
+            if shown.isEmpty { EmptyStateView(symbol: "chart.bar.doc.horizontal", title: "Nothing spent", body: "No charges landed in this period.") }
             else {
                 ZStack {
                     Text("Usual").fontWeight(.semibold)
@@ -346,19 +342,6 @@ struct WhereView: View {
                 }
                 .buttonStyle(.plain)
                 if i < shown.count - 1 { RowDivider() }
-            }
-            if folds {
-                Divider().overlay(Theme.Border.subtle)
-                Button { withAnimation(.snappy) { showAllRows.toggle() } } label: {
-                    HStack(spacing: 8) {
-                        Text(showAllRows ? "Show fewer" : "\(hidden.count) more categories").font(Theme.Font.headline).foregroundStyle(Theme.Text.primary)
-                        Spacer()
-                        if !showAllRows { Text(hidden.reduce(Decimal(0)) { $0 + $1.amount }.money).font(Theme.Font.footnote).foregroundStyle(Theme.Text.secondary) }
-                        Image(systemName: showAllRows ? "chevron.up" : "chevron.down").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.Text.tertiary)
-                    }
-                    .padding(.vertical, 14).padding(.horizontal, Theme.Spacing.s16).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, Theme.Spacing.s16).padding(.top, Theme.Spacing.s12)
