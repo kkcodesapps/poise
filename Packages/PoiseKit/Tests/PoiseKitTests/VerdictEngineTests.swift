@@ -33,6 +33,18 @@ struct VerdictEngineTests {
         #expect(ahead.amount == Fix.money("1135.61"))   // 3000 − 1546.40 − 17.99 − 300
     }
 
+    @Test func aheadShowsItsWorking() {
+        var rich = Fix.checking; rich.available = Fix.money("3000")
+        let input = VerdictInput(accounts: [rich, Fix.savings], transactions: [], streams: streams, now: now, nextPayday: payday, committedSavings: Fix.money("300"), calendar: Fix.calendar)
+        let ahead = VerdictEngine.ahead(input)
+        let b = try! #require(ahead.breakdown)
+        #expect(b.start == Fix.money("3000"))
+        // Rent and ComEd on the 22nd, Netflix on the 24th, savings last; payday itself isn't a step.
+        #expect(b.steps.map(\.name) == ["ComEd", "Rent", "Netflix", "Savings"] || b.steps.map(\.name) == ["Rent", "ComEd", "Netflix", "Savings"])
+        #expect(b.steps.last?.kind == .savings)
+        #expect(b.start + b.steps.reduce(Decimal(0)) { $0 + $1.amount } == ahead.amount)
+    }
+
     @Test func keptIsIncomeMinusNetSpend() {
         let rows = [
             Fix.tx("p", "chk", "2150", "Acme Payroll", on: Fix.day(2026, 9, 12), kind: .income),
@@ -49,6 +61,10 @@ struct VerdictEngineTests {
         #expect(kept.keptSoFar == Fix.money("1992.90"))
         #expect(kept.expectedIncome == Fix.money("4300"))
         #expect(kept.onPacePercent > 0.5 && kept.onPacePercent < 1)
+        // The dollar forecast is the same answer as the percentage, in money: never the backward-looking month-to-date.
+        let fromPercent = (kept.expectedIncome * Decimal(kept.onPacePercent)).roundedToCents
+        #expect(abs(NSDecimalNumber(decimal: kept.projectedKept - fromPercent).doubleValue) < 0.02)
+        #expect(kept.projectedKept > 0 && kept.projectedKept < kept.expectedIncome)
     }
 
     @Test func statusRules() {
@@ -57,7 +73,19 @@ struct VerdictEngineTests {
         #expect(VerdictEngine.status(ahead: ok, kept: Kept(keptSoFar: 1840, expectedIncome: 4300, onPacePercent: 0.31), target: 0.2, anomalies: 0) == .goodShape)
         #expect(VerdictEngine.status(ahead: ok, kept: Kept(keptSoFar: 720, expectedIncome: 4300, onPacePercent: 0.12), target: 0.2, anomalies: 0) == .onTrack)
         #expect(VerdictEngine.status(ahead: short, kept: Kept(keptSoFar: 460, expectedIncome: 4300, onPacePercent: 0.08), target: 0.2, anomalies: 0) == .headsUp)
-        #expect(VerdictEngine.status(ahead: ok, kept: Kept(keptSoFar: 1840, expectedIncome: 4300, onPacePercent: 0.31), target: 0.2, anomalies: 1) == .headsUp)
+        #expect(VerdictEngine.status(ahead: ok, kept: Kept(keptSoFar: 1840, expectedIncome: 4300, onPacePercent: 0.31), target: 0.2, anomalies: 1) == .goodShape)
+        // Behind on Ahead with no crunch day (savings set aside past what's there) is still a heads-up.
+        #expect(VerdictEngine.status(ahead: Ahead(amount: -40, through: payday, crunch: nil), kept: Kept(keptSoFar: 1840, expectedIncome: 4300, onPacePercent: 0.31), target: 0.2) == .headsUp)
+    }
+
+    @Test func smallOrIncomeChangesAreNotPriceRises() {
+        func s(_ kind: StreamKind, _ prev: String, _ now: String) -> RecurringStream {
+            RecurringStream(id: "x", merchant: "X", kind: kind, cadence: .monthly, amount: Fix.money(now), previousAmount: Fix.money(prev), lastSeen: Fix.day(2026, 9, 1), nextExpected: Fix.day(2026, 10, 1))
+        }
+        #expect(s(.subscription, "15.49", "17.99").priceWentUp)
+        #expect(!s(.subscription, "7.94", "8.24").priceWentUp)       // 30¢
+        #expect(!s(.bill, "1450", "1460").priceWentUp)                // $10 on rent is under 3%
+        #expect(!s(.income, "7.94", "18.24").priceWentUp)             // a deposit going up is good news
     }
 
     @Test func paydayComesFromTheIncomeStream() {

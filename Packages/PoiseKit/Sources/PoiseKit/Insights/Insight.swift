@@ -66,7 +66,7 @@ public enum InsightEngine {
         if input.verdict.kept.onPacePercent >= 0.3 {
             out.append(Insight(id: "positive-\(cal.component(.month, from: input.now))", kind: .positive, tone: .good,
                                title: "On pace to keep \(Int((input.verdict.kept.onPacePercent * 100).rounded()))% this month",
-                               body: "\(money(input.verdict.kept.keptSoFar)) kept so far. Keep the same rhythm through payday and it holds.", rank: 6))
+                               body: "Your money's on track to grow by about \(money(input.verdict.kept.projectedKept)) by month end, on top of what you have. Keep the same rhythm and it holds.", rank: 6))
         }
         for s in input.streams where s.kind == .subscription {
             let ageDays = cal.dateComponents([.day], from: s.lastSeen, to: input.now).day ?? 0

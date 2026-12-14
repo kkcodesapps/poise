@@ -7,7 +7,34 @@ import { pushPrefs, sendPush } from "./apns.ts";
 export interface WrittenRow {
   id: string; merchant: string; posted_date: string; kind: string; pending: boolean;
   amount: number; provider_category: string | null; account_id: string; created_at: string; category: string | null;
-  pending_txn_id?: string | null;
+  pending_txn_id?: string | null; authorized_date?: string | null;
+}
+
+/** Posted rows that are a charge already seen pending. The phone heard about it when it first went through; the day it
+ *  settles is not news. Plaid links the two outright (`pending_txn_id`); Wallet and some banks don't, so an earlier
+ *  pending row on the same card, same merchant and a similar amount (tips move it) counts too — deleted or not, since
+ *  the pending twin is usually gone by the time its posted row lands. */
+async function settlements(db: SupabaseClient, userID: string, rows: WrittenRow[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  const posted = rows.filter((r) => !r.pending);
+  for (const r of posted) if (r.pending_txn_id) out.add(r.id);
+  const unlinked = posted.filter((r) => !out.has(r.id));
+  if (!unlinked.length) return out;
+  const earliest = unlinked.map((r) => r.authorized_date ?? r.posted_date).sort()[0];
+  const from = new Date(new Date(earliest).getTime() - 10 * 86_400_000).toISOString().slice(0, 10);
+  const { data } = await db.from("transactions").select("id, merchant, amount, account_id, posted_date, authorized_date")
+    .eq("user_id", userID).eq("pending", true).in("account_id", [...new Set(unlinked.map((r) => r.account_id))])
+    .gte("posted_date", from).limit(500);
+  type Pending = { id: string; merchant: string; amount: number; account_id: string; posted_date: string; authorized_date: string | null };
+  for (const r of unlinked) {
+    const day = new Date(r.authorized_date ?? r.posted_date).getTime();
+    const twin = (data ?? []).find((p: Pending) => p.id !== r.id && p.account_id === r.account_id
+      && merchantKey(p.merchant) === merchantKey(r.merchant)
+      && Math.abs(Math.abs(p.amount) - Math.abs(r.amount)) <= Math.max(1, Math.abs(r.amount) * 0.3)
+      && Math.abs(new Date(p.authorized_date ?? p.posted_date).getTime() - day) <= 7 * 86_400_000);
+    if (twin) out.add(r.id);
+  }
+  return out;
 }
 
 const money = (n: number) => `$${Math.abs(n).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ",")}`;
@@ -18,9 +45,14 @@ const builtIn: Record<string, string> = { home: "Home", groceries: "Groceries", 
 export async function notifyAfterSync(db: SupabaseClient, userID: string, written: WrittenRow[], opts: { firstSync: boolean }) {
   if (opts.firstSync || !written.length) return;
   const now = Date.now();
-  const cutoff = new Date(now - 3 * 86_400_000).toISOString().slice(0, 10);
-  // Rows inserted by this very sync (the upsert echoes updates too), and recent enough to be news.
-  const fresh = written.filter((r) => now - new Date(r.created_at).getTime() < 120_000 && r.posted_date >= cutoff);
+  const day = (n: number) => new Date(now - n * 86_400_000).toISOString().slice(0, 10);
+  // Rows inserted by this very sync (the upsert echoes updates too), and recent enough to be news: the day the charge
+  // happened, not the day it posted, so a purchase that takes three days to settle doesn't read as new on day three.
+  const inserted = written.filter((r) => now - new Date(r.created_at).getTime() < 120_000 && (r.authorized_date ?? r.posted_date) >= day(r.pending ? 3 : 2));
+  if (!inserted.length) return;
+  // A charge is news once — when it first goes through, usually pending. Settling later sends nothing.
+  const settled = await settlements(db, userID, inserted);
+  const fresh = inserted.filter((r) => !settled.has(r.id));
   if (!fresh.length) return;
   const prefs = await pushPrefs(db, userID);
   const { data: accts } = await db.from("accounts").select("id, name, hidden").in("id", [...new Set(fresh.map((r) => r.account_id))]);

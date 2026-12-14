@@ -17,7 +17,44 @@ public struct Ahead: Hashable, Sendable {
     public let amount: Decimal
     public let through: Date
     public let crunch: Crunch?
-    public init(amount: Decimal, through: Date, crunch: Crunch?) { self.amount = amount; self.through = through; self.crunch = crunch }
+    /// How the amount was worked out, step by step. Nil only where an Ahead is built by hand (previews, tests).
+    public let breakdown: AheadBreakdown?
+    public init(amount: Decimal, through: Date, crunch: Crunch?, breakdown: AheadBreakdown? = nil) { self.amount = amount; self.through = through; self.crunch = crunch; self.breakdown = breakdown }
+}
+
+/// One thing that moves the spending balance between now and payday.
+public struct AheadStep: Hashable, Sendable, Identifiable {
+    public enum Kind: String, Hashable, Sendable { case inFlight, card, bill, income, savings }
+    public let kind: Kind
+    public let name: String
+    /// When it leaves (or lands). Nil for money set aside, which has no day.
+    public let date: Date?
+    /// Signed: negative leaves checking, positive lands in it.
+    public let amount: Decimal
+    public var id: String { "\(kind.rawValue)|\(name)|\(date?.timeIntervalSinceReferenceDate ?? 0)" }
+    public init(kind: Kind, name: String, date: Date?, amount: Decimal) { self.kind = kind; self.name = name; self.date = date; self.amount = amount }
+}
+
+/// The working behind Ahead: what's in checking & cash now, and every step down to the number.
+public struct AheadBreakdown: Hashable, Sendable {
+    /// Spending accounts' balances, the same figure Ahead starts from.
+    public let start: Decimal
+    /// How much of `start` is deposits that haven't posted yet.
+    public let pending: Decimal
+    /// The spending accounts it adds up, e.g. "Chase ••7870".
+    public let accounts: [String]
+    /// In the order they happen; money set aside last.
+    public let steps: [AheadStep]
+    /// Cards whose statement is due after payday, so they don't count yet.
+    public let afterPayday: [(name: String, date: Date)]
+    public init(start: Decimal, pending: Decimal, accounts: [String], steps: [AheadStep], afterPayday: [(name: String, date: Date)]) {
+        self.start = start; self.pending = pending; self.accounts = accounts; self.steps = steps; self.afterPayday = afterPayday
+    }
+    public static func == (a: Self, b: Self) -> Bool {
+        a.start == b.start && a.pending == b.pending && a.accounts == b.accounts && a.steps == b.steps
+            && a.afterPayday.map(\.name) == b.afterPayday.map(\.name) && a.afterPayday.map(\.date) == b.afterPayday.map(\.date)
+    }
+    public func hash(into h: inout Hasher) { h.combine(start); h.combine(steps) }
 }
 
 /// What stayed with you this month: income − net spend, and where that lands at month-end.
@@ -27,7 +64,13 @@ public struct Kept: Hashable, Sendable {
     public let expectedIncome: Decimal
     /// Projected kept ÷ expected income for the month. Uses expected income so early-month never reads negative.
     public let onPacePercent: Double
-    public init(keptSoFar: Decimal, expectedIncome: Decimal, onPacePercent: Double) { self.keptSoFar = keptSoFar; self.expectedIncome = expectedIncome; self.onPacePercent = onPacePercent }
+    /// Where the month lands at this pace, in dollars: what's left of expected income by month end. The forward-looking
+    /// twin of `onPacePercent` — `keptSoFar` looks back, and reads negative every month until payday lands.
+    public let projectedKept: Decimal
+    public init(keptSoFar: Decimal, expectedIncome: Decimal, onPacePercent: Double, projectedKept: Decimal? = nil) {
+        self.keptSoFar = keptSoFar; self.expectedIncome = expectedIncome; self.onPacePercent = onPacePercent
+        self.projectedKept = projectedKept ?? (expectedIncome * Decimal(onPacePercent)).roundedToCents
+    }
 }
 
 public struct Verdict: Hashable, Sendable {
@@ -95,8 +138,11 @@ public enum VerdictEngine {
         return Verdict(status: status(ahead: ahead, kept: kept, target: input.keptTarget, anomalies: input.anomalies), ahead: ahead, kept: kept)
     }
 
-    public static func status(ahead: Ahead, kept: Kept, target: Double, anomalies: Int) -> VerdictStatus {
-        if ahead.crunch != nil || kept.onPacePercent < 0 || anomalies > 0 { return .headsUp }
+    /// Money only: running short before payday, or spending more than comes in. Things worth a look (a fee, a refund
+    /// still owed, a price change) live in Leaks and Watching; they used to tip this into Heads up, which left it red
+    /// for weeks over a $72 refund. `anomalies` is kept for callers but no longer moves the status.
+    public static func status(ahead: Ahead, kept: Kept, target: Double, anomalies: Int = 0) -> VerdictStatus {
+        if ahead.crunch != nil || ahead.amount < 0 || kept.onPacePercent < 0 { return .headsUp }
         if ahead.amount >= 0, kept.onPacePercent >= target { return .goodShape }
         return .onTrack
     }
@@ -116,10 +162,16 @@ public enum VerdictEngine {
         let cal = input.calendar
         let payday = cal.startOfDay(for: nextPayday(input))
         let today = cal.startOfDay(for: input.now)
-        var balance = input.accounts.filter { $0.role == .spending }.reduce(Decimal(0)) { $0 + $1.balance }
+        let spending = input.accounts.filter { $0.role == .spending }
+        let start = spending.reduce(Decimal(0)) { $0 + $1.balance }
+        var balance = start
+        var steps: [AheadStep] = []
+        var later: [(name: String, date: Date)] = []
         // A card payment checking hasn't caught up with yet is money already spoken for (Next 14 counts it today too).
-        balance -= CashflowEngine.paymentsInFlight(accounts: input.accounts, transactions: input.transactions, now: input.now, calendar: cal)
-            .reduce(Decimal(0)) { $0 + $1.amount }
+        for p in CashflowEngine.paymentsInFlight(accounts: input.accounts, transactions: input.transactions, now: input.now, calendar: cal) {
+            balance -= p.amount
+            steps.append(AheadStep(kind: .inFlight, name: p.card, date: today, amount: -p.amount))
+        }
 
         var byDay: [Date: Decimal] = [:]
         // The same picture as Next 14: card charges settle through the statement, and the statement leaves checking.
@@ -127,16 +179,25 @@ public enum VerdictEngine {
         for a in input.accounts where a.role == .credit && !a.hidden {
             guard let next = a.nextDue(now: input.now, calendar: cal), let amount = a.statementPayment(default: input.newCardsPay) else { continue }
             let day = cal.startOfDay(for: next.date)
-            if day > today, day <= payday { byDay[day, default: 0] -= amount }
+            if day > today, day <= payday {
+                byDay[day, default: 0] -= amount
+                steps.append(AheadStep(kind: .card, name: a.name, date: day, amount: -amount))
+            } else if day > payday, let horizon = cal.date(byAdding: .day, value: 31, to: payday), day <= horizon {
+                later.append((a.name, day))
+            }
         }
         for s in input.streams {
             if let a = s.accountID, cards.contains(a) { continue }
             for d in s.occurrences(after: today, through: payday, calendar: cal) {
                 let day = cal.startOfDay(for: d)
                 if s.kind == .income {
-                    if day < payday { byDay[day, default: 0] += s.amount }   // payday itself is the boundary, not counted
+                    if day < payday {   // payday itself is the boundary, not counted
+                        byDay[day, default: 0] += s.amount
+                        steps.append(AheadStep(kind: .income, name: s.merchant, date: day, amount: s.amount))
+                    }
                 } else {
                     byDay[day, default: 0] -= s.amount
+                    steps.append(AheadStep(kind: .bill, name: s.merchant, date: day, amount: -s.amount))
                 }
             }
         }
@@ -148,7 +209,13 @@ public enum VerdictEngine {
             if balance < 0, crunch == nil { crunch = Crunch(date: day, shortfall: -balance) }
             day = cal.date(byAdding: .day, value: 1, to: day) ?? payday.addingTimeInterval(1)
         }
-        return Ahead(amount: balance - input.committedSavings, through: payday, crunch: crunch)
+        steps.sort { ($0.date ?? .distantFuture, $0.kind.rawValue) < ($1.date ?? .distantFuture, $1.kind.rawValue) }
+        if input.committedSavings != 0 { steps.append(AheadStep(kind: .savings, name: "Savings", date: nil, amount: -input.committedSavings)) }
+        let ids = Set(spending.map(\.id))
+        let pending = input.transactions.filter { ids.contains($0.accountID) && $0.pending && $0.amount > 0 }.reduce(Decimal(0)) { $0 + $1.amount }
+        let names = spending.filter { !$0.hidden }.map { a in a.mask.map { "\(a.name) ••\($0)" } ?? a.name }
+        let breakdown = AheadBreakdown(start: start, pending: pending, accounts: names, steps: steps, afterPayday: later.sorted { $0.date < $1.date })
+        return Ahead(amount: balance - input.committedSavings, through: payday, crunch: crunch, breakdown: breakdown)
     }
 
     public static func kept(_ input: VerdictInput) -> Kept {
@@ -191,6 +258,6 @@ public enum VerdictEngine {
         let projectedSpend = netSpend + avgDailyWants * daysRemaining + billsRemaining
         let projectedKept = (expected - projectedSpend).roundedToCents
         let onPace = expected > 0 ? Double(truncating: (projectedKept / expected) as NSDecimalNumber) : 0
-        return Kept(keptSoFar: keptSoFar.roundedToCents, expectedIncome: expected, onPacePercent: onPace)
+        return Kept(keptSoFar: keptSoFar.roundedToCents, expectedIncome: expected, onPacePercent: onPace, projectedKept: projectedKept)
     }
 }

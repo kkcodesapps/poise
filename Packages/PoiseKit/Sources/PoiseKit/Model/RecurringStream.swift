@@ -86,9 +86,12 @@ public struct RecurringStream: Identifiable, Hashable, Codable, Sendable {
         self.returnedAt = returnedAt
     }
 
+    /// A price rise worth telling someone about: on something they pay (never a deposit or interest), at least a
+    /// dollar and at least 3%. Thirty cents on an $8 charge is noise, usually tax or rounding.
     public var priceWentUp: Bool {
-        guard let previousAmount else { return false }
-        return amount > previousAmount
+        guard kind != .income, let previousAmount, previousAmount > 0 else { return false }
+        let rise = amount - previousAmount
+        return rise >= 1 && rise / previousAmount >= Decimal(string: "0.03")!
     }
 
     /// Every expected occurrence in `(from, through]`.

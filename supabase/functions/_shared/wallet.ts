@@ -218,7 +218,7 @@ export async function applyWallet(db: SupabaseClient, item: WalletItem, body: Wa
   });
   let written: WrittenRow[] = [];
   if (rows.length) {
-    const { data, error } = await db.from("transactions").upsert(rows, { onConflict: "account_id,provider_txn_id" }).select("id, merchant, posted_date, kind, pending, amount, provider_category, account_id, created_at, category, pending_txn_id");
+    const { data, error } = await db.from("transactions").upsert(rows, { onConflict: "account_id,provider_txn_id" }).select("id, merchant, posted_date, kind, pending, amount, provider_category, account_id, created_at, category, pending_txn_id, authorized_date");
     if (error) throw error;
     written = (data ?? []) as WrittenRow[];
   }
